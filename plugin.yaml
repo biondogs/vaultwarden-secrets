@@ -1,0 +1,7 @@
+name: vaultwarden-secrets
+description: Secret source for self-hosted Vaultwarden — resolves env vars from a seat's vault at startup (Bitwarden Secrets Manager replacement for self-hosted estates).
+version: 0.1.0
+author: HNIC estate
+license: MIT
+hooks:
+  - register_secret_source

@@ -147,14 +147,44 @@ class VaultwardenSource(SecretSource):
                   "security > API key, then update VW_<SEAT>_CLIENT_SECRET in ~/.hermes/.env.")
     remediation_hints = {ErrorKind.AUTH_FAILED: _AUTH_HINT, ErrorKind.AUTH_EXPIRED: _AUTH_HINT}
 
+    # Keys the webapp settings form (plugin.yaml config_schema -> plugins.entries
+    # .<id>.settings) can write; merged over the secrets.<name> section by _effective.
+    _SCHEMA_KEYS = frozenset({
+        "seat", "seat_map", "server", "client_id", "client_secret",
+        "cache_ttl_seconds", "cache_max_stale_seconds", "override_existing",
+        "env", "timeout_seconds",
+    })
+
+    def __init__(self, ctx=None):
+        self._ctx = ctx
+
+    def _effective(self, cfg: dict) -> dict:
+        """secrets.<name> section merged with the webapp settings form values
+        (ctx.get_config reads plugins.entries.<id>.settings); form wins where set."""
+        cfg = cfg if isinstance(cfg, dict) else {}
+        if self._ctx is None:
+            return cfg
+        merged = dict(cfg)
+        for key in self._SCHEMA_KEYS:
+            try:
+                val = self._ctx.get_config(key)
+            except Exception:
+                val = None
+            if val is not None:
+                merged[key] = val
+        return merged
+
+    def is_enabled(self, cfg: dict) -> bool:
+        return bool(self._effective(cfg).get("enabled"))
+
     def override_existing(self, cfg: dict) -> bool:
-        return bool(cfg.get("override_existing", True))
+        return bool(self._effective(cfg).get("override_existing", True))
 
     def fetch_timeout_seconds(self, cfg: dict) -> float:
-        return float(cfg.get("timeout_seconds", 30))
+        return float(self._effective(cfg).get("timeout_seconds", 30))
 
     def protected_env_vars(self, cfg: dict):
-        seat = str(cfg.get("seat", "")).upper()
+        seat = str(self._effective(cfg).get("seat", "")).upper()
         if not seat:
             return frozenset()
         return frozenset({f"VW_{seat}_CLIENT_ID", f"VW_{seat}_CLIENT_SECRET"})
@@ -186,7 +216,7 @@ class VaultwardenSource(SecretSource):
 
     # --- fetch -------------------------------------------------------------
     def fetch(self, cfg: dict, home_path: Path) -> FetchResult:
-        cfg = cfg if isinstance(cfg, dict) else {}
+        cfg = self._effective(cfg)
         result = FetchResult()
         seat = str(cfg.get("seat", "")).strip()
         server = str(cfg.get("server", "")).strip()
@@ -286,6 +316,7 @@ class VaultwardenSource(SecretSource):
             return [], ErrorKind.AUTH_FAILED, f"ciphers response unusable: {body[:160]}"
 
     def _map_secrets(self, ciphers, cfg):
+        cfg = self._effective(cfg)
         secrets, warnings = {}, []
         for c in ciphers:
             name = c.get("name")
@@ -371,4 +402,4 @@ def clear_caches(home_path=None):
 
 
 def register(ctx):
-    ctx.register_secret_source(VaultwardenSource())
+    ctx.register_secret_source(VaultwardenSource(ctx))

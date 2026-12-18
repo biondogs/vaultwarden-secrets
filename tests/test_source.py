@@ -1,0 +1,170 @@
+import base64
+import json
+import os
+import time
+
+import bwcrypto
+from agent.secret_sources.base import ErrorKind
+
+
+def _src(plugin, world):
+    return plugin.VaultwardenSource(ctx=None, transport=world.transport_fn)
+
+
+def test_personal_item_with_item_key(plugin, world, home, cfg):
+    world.cipher("p1", "PERSONAL_TOKEN", password="pw-personal")
+    r = _src(plugin, world).fetch(cfg, home)
+    assert r.error is None, r.error
+    assert r.secrets == {"PERSONAL_TOKEN": "pw-personal"}
+
+
+def test_org_item_with_item_key(plugin, world, home, cfg):
+    world.cipher("o1", "ORG_TOKEN", org=True, password="pw-org-keyed")
+    r = _src(plugin, world).fetch(cfg, home)
+    assert r.error is None, r.error
+    assert r.secrets == {"ORG_TOKEN": "pw-org-keyed"}
+
+
+def test_org_item_null_key_falls_back_to_org_key(plugin, world, home, cfg):
+    c = world.cipher("o2", "ORG_NULLKEY", org=True, item_key=False, password="pw-org-nullkey")
+    assert c["key"] is None
+    r = _src(plugin, world).fetch(cfg, home)
+    assert r.error is None, r.error
+    assert r.secrets == {"ORG_NULLKEY": "pw-org-nullkey"}
+
+
+def test_mapped_ref_and_custom_field(plugin, world, home, cfg):
+    world.cipher("o3", "Web login (portal)", org=True, username="alice", password="pw3",
+                 fields=[("api", "fieldval")])
+    cfg["env"] = {"PORTAL_USER": "Web login (portal)/username", "PORTAL_API": "Web login (portal)/api"}
+    r = _src(plugin, world).fetch(cfg, home)
+    assert r.error is None, r.error
+    assert r.secrets == {"PORTAL_USER": "alice", "PORTAL_API": "fieldval"}
+    assert any("not a valid env-var name" in w for w in r.warnings)
+
+
+def test_corrupted_ciphertext_raises(plugin, world, home, cfg):
+    world.cipher("good", "GOOD", org=True, password="fine")
+    bad = world.cipher("bad", "BAD", org=True, password="x")
+    iv, ct, mac = bad["login"]["password"][2:].split("|")
+    flipped = bytearray(base64.b64decode(ct)); flipped[0] ^= 1
+    bad["login"]["password"] = "2." + "|".join([iv, base64.b64encode(bytes(flipped)).decode(), mac])
+    r = _src(plugin, world).fetch(cfg, home)
+    assert r.error_kind == ErrorKind.INTERNAL
+    assert "cipher bad.login.password" in r.error and "failed to decrypt" in r.error
+    assert r.secrets == {}  # nothing applied, not even the good item
+
+
+def test_plaintext_value_is_refused_not_passed_through(plugin, world, home, cfg):
+    world.cipher("raw", "RAW", org=True, password="x", raw={"name": "RAW_PLAIN_NAME"})
+    r = _src(plugin, world).fetch(cfg, home)
+    assert r.error_kind == ErrorKind.INTERNAL and "not an encrypted value" in r.error
+    assert r.secrets == {}
+
+
+def test_decrypts_to_ciphertext_is_refused(plugin, world, home, cfg):
+    inner = bwcrypto.enc2(b"secret", os.urandom(64))
+    world.cipher("dbl", "DOUBLE", org=True, item_key=False, password=inner)
+    r = _src(plugin, world).fetch(cfg, home)
+    assert r.error_kind == ErrorKind.INTERNAL and "decrypted to ciphertext" in r.error
+    assert r.secrets == {}
+
+
+def test_wrong_user_key_is_auth_failure(plugin, world, home, cfg):
+    world.cipher("o1", "ORG_TOKEN", org=True, password="pw")
+    env = (home / ".env").read_text().splitlines()
+    env = [l for l in env if "USER_KEY" not in l] + [
+        f"VW_{world.SEAT}_USER_KEY={base64.b64encode(os.urandom(64)).decode()}"]
+    (home / ".env").write_text("\n".join(env) + "\n")
+    r = _src(plugin, world).fetch(cfg, home)
+    assert r.error_kind == ErrorKind.AUTH_FAILED and "USER_KEY" in r.error
+    assert r.secrets == {}
+
+
+def test_missing_user_key_is_not_configured(plugin, world, home, cfg):
+    (home / ".env").write_text("\n".join(l for l in (home / ".env").read_text().splitlines()
+                                         if "USER_KEY" not in l) + "\n")
+    r = _src(plugin, world).fetch(cfg, home)
+    assert r.error_kind == ErrorKind.NOT_CONFIGURED
+
+
+# --- cache -----------------------------------------------------------------------
+def _legacy_path(plugin, home, world):
+    return home / ".cache" / "vaultwarden-secrets" / plugin._legacy_cache_name(
+        "http://127.0.0.1:8222", "user.synthetic", world.SEAT)
+
+
+def _v2_path(plugin, home, world):
+    return home / ".cache" / "vaultwarden-secrets" / plugin._cache_name(
+        "http://127.0.0.1:8222", "user.synthetic", world.SEAT)
+
+
+def test_stale_v011_cache_entry_is_ignored_and_removed(plugin, world, home, cfg):
+    world.cipher("o1", "ORG_TOKEN", org=True, password="pw-live")
+    legacy = _legacy_path(plugin, home, world)
+    legacy.parent.mkdir(parents=True)
+    # v0.1.1 shape: fresh timestamp, ciphertext value under a raw cipher name
+    legacy.write_text(json.dumps({"at": time.time(), "secrets": {
+        "ORG_TOKEN": world.ciphers[0]["login"]["password"]}}))
+    r = _src(plugin, world).fetch(cfg, home)
+    assert r.error is None and r.secrets == {"ORG_TOKEN": "pw-live"}
+    assert not legacy.exists()
+    assert ("GET", "http://127.0.0.1:8222/api/sync") in world.calls  # went live
+
+
+def test_v011_blob_at_v2_path_is_ignored(plugin, world, home, cfg):
+    world.cipher("o1", "ORG_TOKEN", org=True, password="pw-live")
+    p = _v2_path(plugin, home, world)
+    p.parent.mkdir(parents=True)
+    p.write_text(json.dumps({"at": time.time(), "secrets": {"ORG_TOKEN": "pw-old"}}))
+    r = _src(plugin, world).fetch(cfg, home)
+    assert r.secrets == {"ORG_TOKEN": "pw-live"}
+
+
+def test_v2_cache_holding_ciphertext_is_never_served_fresh_or_stale(plugin, world, home, cfg):
+    world.cipher("o1", "ORG_TOKEN", org=True, password="pw-live")
+    p = _v2_path(plugin, home, world)
+    p.parent.mkdir(parents=True)
+    tampered = {"format": plugin.CACHE_FORMAT, "at": time.time(),
+                "secrets": {"ORG_TOKEN": world.ciphers[0]["login"]["password"]}}
+    p.write_text(json.dumps(tampered))
+    r = _src(plugin, world).fetch(cfg, home)  # fresh path
+    assert r.secrets == {"ORG_TOKEN": "pw-live"}
+    p.write_text(json.dumps(tampered))
+    world.fail_with = "network"
+    r = _src(plugin, world).fetch(dict(cfg, cache_ttl_seconds=0), home)  # stale path
+    assert r.error_kind == ErrorKind.NETWORK and r.secrets == {}
+    assert not p.exists()
+
+
+def test_legacy_cache_never_used_as_stale(plugin, world, home, cfg):
+    legacy = _legacy_path(plugin, home, world)
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text(json.dumps({"at": time.time(), "secrets": {"X": "2.aaaa|bbbb|cccc"}}))
+    world.fail_with = "network"
+    r = _src(plugin, world).fetch(cfg, home)
+    assert r.error_kind == ErrorKind.NETWORK and r.secrets == {}
+
+
+def test_fresh_cache_roundtrip_and_stale_on_network_only(plugin, world, home, cfg):
+    world.cipher("o1", "ORG_TOKEN", org=True, password="pw-live")
+    r = _src(plugin, world).fetch(cfg, home)
+    p = _v2_path(plugin, home, world)
+    assert p.exists() and oct(p.stat().st_mode & 0o777) == "0o600"
+    n = len(world.calls)
+    r = _src(plugin, world).fetch(cfg, home)
+    assert r.secrets == {"ORG_TOKEN": "pw-live"} and len(world.calls) == n  # cache hit
+    world.fail_with = "network"
+    r = _src(plugin, world).fetch(dict(cfg, cache_ttl_seconds=0), home)
+    assert r.error is None and r.secrets == {"ORG_TOKEN": "pw-live"}
+    assert any("served stale cache" in w for w in r.warnings)
+    world.fail_with = 401
+    r = _src(plugin, world).fetch(dict(cfg, cache_ttl_seconds=0), home)
+    assert r.error_kind == ErrorKind.AUTH_FAILED and r.secrets == {}  # never stale on auth
+
+
+def test_error_text_never_contains_values(plugin, world, home, cfg):
+    bad = world.cipher("bad", "BAD", org=True, password="supersecretvalue")
+    bad["login"]["password"] = bad["login"]["password"][:-6] + "AAAAA="
+    r = _src(plugin, world).fetch(cfg, home)
+    assert r.error and "supersecretvalue" not in r.error and "synthetic-secret" not in r.error

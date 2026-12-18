@@ -1,139 +1,77 @@
-"""Vaultwarden secret source — self-hosted replacement for the bundled
-Bitwarden Secrets Manager source.
+"""Vaultwarden secret source + browser-vault login backend for self-hosted estates.
 
-Resolves environment variables from a seat's Vaultwarden vault at process
-startup. Mirrors the bundled `bitwarden` source's posture in full —
-override-by-default, fresh + stale disk cache, rate-limit retry with backoff,
-status-classified errors, fail-open startup, protected bootstrap vars,
-remediation hints — but speaks the Vaultwarden vault API instead of BSM, so a
-self-hosted estate needs no cloud account and no Enterprise license. Adds two
-things BSM does not have: seat enforcement (a seat reads only its own vault)
-and mapped refs (`env:` map, like the 1Password source).
+Resolves environment variables from a seat's Vaultwarden vault at process startup
+(Bitwarden Secrets Manager replacement), and offers the seat's logins to the core
+``browser_vault`` tool as a plugin LoginBackend (``vault.vaultwarden.enabled: true``).
+
+v0.2.0: client-side decryption. Org-collection items are decrypted with the org key
+unwrapped via the seat's RSA key (``VW_<SEAT>_USER_KEY``), item keys honoured, NULL item
+key falls back to the org key. Anything that does not decrypt to plaintext raises; the
+cache is versioned (v0.1.1 entries — which held ciphertext — are ignored and deleted) and
+every cached value is re-validated before it is served.
 
 Config (secrets.vaultwarden):
   enabled: true
-  seat: HNIC                  # seat name; resolved via seat_map or direct creds
+  seat: HNIC                  # seat name; resolved via seat_map
   seat_map: ~/.hermes/vaultwarden-agents.map   # seat | url | account
   server: http://...          # overrides seat_map url when set
   client_id / client_secret:  # direct creds; else VW_<SEAT>_CLIENT_ID/_SECRET from .env
-  override_existing: true     # default true, like the bundled bitwarden source
-  cache_ttl_seconds: 300      # fresh disk+memory cache TTL; 0 disables fresh reuse
-  cache_max_stale_seconds: 86400  # stale last-good window for transport failures
+                              # VW_<SEAT>_USER_KEY (b64, 64 bytes) from .env is required
+  override_existing: true
+  cache_ttl_seconds: 300      # fresh disk cache TTL; 0 disables fresh reuse
+  cache_max_stale_seconds: 86400  # stale last-good window for transport failures only
   env:                        # optional mapped refs: VAR: "cipher" or "cipher/field"
   timeout_seconds: 30
 
-Bulk shape: every cipher in the seat's vault becomes an env var named after the
-cipher; its value is login.password, else the first custom field, else notes.
-Mapped refs (env:) win over bulk claims for the same var.
+Bulk shape: every cipher whose decrypted name is a valid env-var name becomes an env var;
+its value is login.password, else the first custom field, else notes. Mapped refs (env:)
+win over bulk claims for the same var.
 """
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import json
+import logging
 import os
-import re
 import time
-import urllib.parse
 from pathlib import Path
 
 from agent.secret_sources.base import (
     ErrorKind,
     FetchResult,
     SecretSource,
-    classify_cli_error,
     coerce_float,
     is_valid_env_name,
-    run_secret_cli,
 )
 
-# Rate-limit retry, mirroring the bundled bitwarden source (#126831 posture).
-_RATE_LIMIT_RETRIES = 2
-_RETRY_AFTER_RE = re.compile(r"try again in (\d+)\s*s", re.IGNORECASE)
-_RETRY_MAX_DELAY = 5.0
-_CURL_TIMEOUT = 25
+from . import vwcore
+from .vwcore import DecryptError, VaultError, assert_plaintext, validate_server_url  # noqa: F401 (re-export)
 
-# Plaintext http is tolerated for loopback and the tailnet/CGNAT + private
-# ranges (a self-hosted vault behind Tailscale or a LAN has no public hop to
-# sniff); everything else must be https, like validate_server_url in bitwarden.py.
-_LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
+logger = logging.getLogger(__name__)
 
+__version__ = "0.2.0"
 
-def validate_server_url(url: str) -> str:
-    candidate = (url or "").strip()
-    if not candidate:
-        raise ValueError("vaultwarden server url is empty")
-    try:
-        parts = urllib.parse.urlsplit(candidate)
-    except ValueError as exc:
-        raise ValueError(f"vaultwarden server {candidate!r} is not a valid URL: {exc}") from exc
-    if parts.scheme not in ("https", "http"):
-        raise ValueError(f"vaultwarden server {candidate!r} must be an https:// URL")
-    if not parts.hostname:
-        raise ValueError(f"vaultwarden server {candidate!r} has no host")
-    if parts.username or parts.password:
-        raise ValueError("vaultwarden server must not embed credentials (user:pass@host)")
-    if parts.scheme == "http":
-        host = parts.hostname.lower()
-        allowed = host in _LOOPBACK
-        if not allowed:
-            try:
-                ip = ipaddress.ip_address(host)
-                allowed = ip.is_private or ip in ipaddress.ip_network("100.64.0.0/10")
-            except ValueError:
-                allowed = host.endswith(".ts.net") or host.endswith(".local")
-        if not allowed:
-            raise ValueError(f"vaultwarden server {candidate!r} uses plaintext http:// outside "
-                             "loopback/tailnet/private ranges — the token would cross the network unencrypted")
-    return candidate
+# Cache format marker. Bump when the cached payload's meaning changes; any other value
+# (including v0.1.1's unversioned {"at","secrets"} blobs, which held ciphertext) is discarded.
+CACHE_FORMAT = "vaultwarden-secrets/plaintext-v2"
+
+_KIND = {
+    "config": ErrorKind.NOT_CONFIGURED,
+    "auth": ErrorKind.AUTH_FAILED,
+    "network": ErrorKind.NETWORK,
+    "timeout": ErrorKind.TIMEOUT,
+    "rate_limited": ErrorKind.RATE_LIMITED,
+    "decrypt": ErrorKind.INTERNAL,
+    "shape": ErrorKind.INTERNAL,
+}
 
 
-def _env_file_get(home_path: Path, key: str) -> str:
-    try:
-        for line in (home_path / ".env").read_text().splitlines():
-            if line.startswith(key + "="):
-                return line.split("=", 1)[1].strip().strip('"').strip("'")
-    except OSError:
-        pass
-    return ""
+def _legacy_cache_name(server: str, cid: str, seat: str) -> str:
+    return hashlib.sha256(f"{server}|{cid}|{seat}".encode()).hexdigest()[:16] + ".json"
 
 
-def _seat_row(home_path: Path, seat: str, map_path: str):
-    p = Path(map_path).expanduser() if map_path else home_path / ".hermes" / "vaultwarden-agents.map"
-    try:
-        for line in p.read_text().splitlines():
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            parts = [x.strip() for x in line.split("|")]
-            if parts[0] == seat:
-                return {"url": parts[1], "account": parts[2] if len(parts) > 2 else ""}
-    except OSError:
-        pass
-    return None
-
-
-def _classify(http_code, body: str) -> ErrorKind:
-    """Status-first classification, mirroring bitwarden.py's status rules."""
-    try:
-        code = int(http_code)
-    except (TypeError, ValueError):
-        code = 0
-    if code == 0:
-        return ErrorKind.NETWORK  # curl transport failure (refused/unreachable)
-    if code in (400, 401, 403):
-        return ErrorKind.AUTH_FAILED
-    if code == 429:
-        return ErrorKind.RATE_LIMITED
-    if 500 <= code <= 599:
-        return ErrorKind.NETWORK
-    return classify_cli_error(body, (
-        (ErrorKind.BINARY_MISSING, ("not found", "failed to invoke")),
-        (ErrorKind.AUTH_FAILED, ("unauthorized", "invalid")),
-        (ErrorKind.RATE_LIMITED, ("too many", "rate limit")),
-        (ErrorKind.TIMEOUT, ("timed out",)),
-        (ErrorKind.NETWORK, ("network", "connection", "resolve", "dns")),
-    ))
+def _cache_name(server: str, cid: str, seat: str) -> str:
+    return "v2-" + hashlib.sha256(f"v2|{server}|{cid}|{seat}".encode()).hexdigest()[:16] + ".json"
 
 
 class VaultwardenSource(SecretSource):
@@ -143,24 +81,23 @@ class VaultwardenSource(SecretSource):
     scheme = "vw"
     override_existing_default = True
 
-    _AUTH_HINT = ("Rotate the seat's API key: Vaultwarden web vault > account settings > "
-                  "security > API key, then update VW_<SEAT>_CLIENT_SECRET in ~/.hermes/.env.")
+    _AUTH_HINT = ("Rotate the seat's API key (Vaultwarden web vault > account settings > security > API key) "
+                  "and update VW_<SEAT>_CLIENT_SECRET in the profile .env; if the private key does not "
+                  "decrypt, VW_<SEAT>_USER_KEY does not belong to this seat.")
     remediation_hints = {ErrorKind.AUTH_FAILED: _AUTH_HINT, ErrorKind.AUTH_EXPIRED: _AUTH_HINT}
 
-    # Keys the webapp settings form (plugin.yaml config_schema -> plugins.entries
-    # .<id>.settings) can write; merged over the secrets.<name> section by _effective.
     _SCHEMA_KEYS = frozenset({
         "seat", "seat_map", "server", "client_id", "client_secret",
         "cache_ttl_seconds", "cache_max_stale_seconds", "override_existing",
         "env", "timeout_seconds",
     })
 
-    def __init__(self, ctx=None):
+    def __init__(self, ctx=None, transport=None):
         self._ctx = ctx
+        self._transport = transport  # tests inject; None -> urllib
 
     def _effective(self, cfg: dict) -> dict:
-        """secrets.<name> section merged with the webapp settings form values
-        (ctx.get_config reads plugins.entries.<id>.settings); form wins where set."""
+        """secrets.<name> merged with plugins.entries.<id>.settings (form wins where set)."""
         cfg = cfg if isinstance(cfg, dict) else {}
         if self._ctx is None:
             return cfg
@@ -187,7 +124,7 @@ class VaultwardenSource(SecretSource):
         seat = str(self._effective(cfg).get("seat", "")).upper()
         if not seat:
             return frozenset()
-        return frozenset({f"VW_{seat}_CLIENT_ID", f"VW_{seat}_CLIENT_SECRET"})
+        return frozenset({f"VW_{seat}_CLIENT_ID", f"VW_{seat}_CLIENT_SECRET", f"VW_{seat}_USER_KEY"})
 
     def config_schema(self) -> dict:
         return {
@@ -198,54 +135,42 @@ class VaultwardenSource(SecretSource):
             "server": {"description": "Vaultwarden base url (overrides seat_map)", "default": ""},
             "client_id": {"description": "Direct client id (else VW_<SEAT>_CLIENT_ID)", "default": ""},
             "client_secret": {"description": "Direct client secret (else VW_<SEAT>_CLIENT_SECRET)", "default": ""},
-            "cache_ttl_seconds": {"description": "Fresh disk+memory cache TTL; 0 disables", "default": 300},
+            "cache_ttl_seconds": {"description": "Fresh disk cache TTL; 0 disables", "default": 300},
             "cache_max_stale_seconds": {"description": "Stale last-good window on transport failure", "default": 86400},
             "override_existing": {"description": "Vault values overwrite .env/shell values", "default": True},
             "env": {"description": "Mapped refs: VAR -> 'cipher' or 'cipher/field'", "default": {}},
-            "timeout_seconds": {"description": "Per-call curl timeout", "default": 30},
+            "timeout_seconds": {"description": "Per-call HTTP timeout", "default": 30},
         }
 
     def remediation(self, kind, cfg):
         base = super().remediation(kind, cfg)
         if kind == ErrorKind.NOT_CONFIGURED:
-            return ("Set secrets.vaultwarden.seat (or client_id/client_secret) and ensure "
-                    "VW_<SEAT>_CLIENT_ID/_CLIENT_SECRET are in ~/.hermes/.env.")
+            return ("Set secrets.vaultwarden.seat and ensure VW_<SEAT>_CLIENT_ID/_CLIENT_SECRET/_USER_KEY "
+                    "are in the profile .env.")
         if kind == ErrorKind.RATE_LIMITED:
             return "Vaultwarden rate-limited the token grant — stagger restarts; retries already applied."
+        if kind == ErrorKind.INTERNAL:
+            return ("A vault item did not decrypt to plaintext; nothing from this source was applied. "
+                    "Check the named cipher in the web vault.")
         return base
 
     # --- fetch -------------------------------------------------------------
     def fetch(self, cfg: dict, home_path: Path) -> FetchResult:
         cfg = self._effective(cfg)
         result = FetchResult()
-        seat = str(cfg.get("seat", "")).strip()
-        server = str(cfg.get("server", "")).strip()
-        cid = str(cfg.get("client_id", "")).strip()
-        csec = str(cfg.get("client_secret", "")).strip()
-        map_path = str(cfg.get("seat_map", "")).strip()
-
-        row = _seat_row(home_path, seat, map_path) if seat else None
-        if not cid or not csec:
-            if row:
-                cid = cid or _env_file_get(home_path, f"VW_{seat}_CLIENT_ID")
-                csec = csec or _env_file_get(home_path, f"VW_{seat}_CLIENT_SECRET")
-        if row:
-            server = server or row["url"]
-        if not seat and not (cid and csec):
-            return result.fail("secrets.vaultwarden.enabled is true but no seat or client "
-                               "credentials are configured.", ErrorKind.NOT_CONFIGURED)
-        if not server:
-            return result.fail("secrets.vaultwarden has no server url (set server or a seat_map row).",
-                               ErrorKind.NOT_CONFIGURED)
+        home_path = Path(home_path)
         try:
-            server = validate_server_url(server)
-        except ValueError as exc:
-            return result.fail(str(exc), ErrorKind.NOT_CONFIGURED)
+            seat = vwcore.resolve_seat(cfg, home_path)
+        except VaultError as exc:
+            return result.fail(str(exc), _KIND.get(exc.kind, ErrorKind.INTERNAL))
 
         ttl = coerce_float(cfg.get("cache_ttl_seconds", 300), 300.0)
         stale_window = coerce_float(cfg.get("cache_max_stale_seconds", 86400), 86400.0)
-        cache_path = home_path / ".cache" / "vaultwarden-secrets" / (
-            hashlib.sha256(f"{server}|{cid}|{seat}".encode()).hexdigest()[:16] + ".json")
+        cache_dir = home_path / ".cache" / "vaultwarden-secrets"
+        cache_path = cache_dir / _cache_name(seat.server, seat.client_id, seat.name)
+        # v0.1.1 cache entries held ciphertext: never read them, remove them.
+        self._unlink(cache_dir / _legacy_cache_name(seat.server, seat.client_id, seat.name))
+        self._unlink(cache_dir / _legacy_cache_name(seat.server + "/", seat.client_id, seat.name))
 
         if ttl > 0:
             cached = self._read_cache(cache_path, ttl)
@@ -253,84 +178,47 @@ class VaultwardenSource(SecretSource):
                 result.secrets = cached
                 return result
 
-        tok, kind, err = self._token(server, cid, csec)
-        if err:
-            result.fail(err, kind)
-            return self._stale_fallback(cache_path, stale_window, kind, result)
-        ciphers, kind, err = self._ciphers(server, tok)
-        if err:
-            result.fail(err, kind)
+        try:
+            sync = vwcore.fetch_sync(seat, self._transport)
+            ciphers = vwcore.decrypt_vault(sync, seat.user_key)
+            del sync
+            secrets, warnings = self._map_secrets(ciphers, cfg)
+            del ciphers
+            for var, val in secrets.items():
+                assert_plaintext(val, f"secret {var}")
+        except VaultError as exc:
+            kind = _KIND.get(exc.kind, ErrorKind.INTERNAL)
+            result.fail(str(exc), kind)
             return self._stale_fallback(cache_path, stale_window, kind, result)
 
-        secrets, warnings = self._map_secrets(ciphers, cfg)
         result.secrets = secrets
         result.warnings.extend(warnings)
         self._write_cache(cache_path, secrets)
         return result
 
     # --- helpers -----------------------------------------------------------
-    def _call(self, server, args):
-        """curl with http_code appended; returns (code, body)."""
-        try:
-            proc = run_secret_cli(["curl", "-s", "-m", str(_CURL_TIMEOUT), "-w", "\n%{http_code}"]
-                                  + args, allow_env=["PATH"], timeout=_CURL_TIMEOUT + 5)
-        except RuntimeError as exc:
-            return 0, str(exc)
-        body, _, code = proc.stdout.rpartition("\n")
-        return code, body
-
-    def _with_retry(self, server, args):
-        kind = ErrorKind.NETWORK
-        code, body = "0", ""
-        for attempt in range(_RATE_LIMIT_RETRIES + 1):
-            code, body = self._call(server, args)
-            kind = _classify(code, body)
-            if kind != ErrorKind.RATE_LIMITED or attempt >= _RATE_LIMIT_RETRIES:
-                return code, body, kind
-            m = _RETRY_AFTER_RE.search(body)
-            delay = min(float(m.group(1)) + 0.5, _RETRY_MAX_DELAY) if m else 1.0
-            time.sleep(delay)
-        return code, body, kind
-
-    def _token(self, server, cid, csec):
-        form = (f"grant_type=client_credentials&client_id={cid}&client_secret={csec}"
-                f"&scope=api&device_identifier=hermes-secrets&device_name=hermes&device_type=0")
-        code, body, kind = self._with_retry(server, [
-            "-X", "POST", "-H", "Content-Type: application/x-www-form-urlencoded",
-            "-d", form, server.rstrip("/") + "/identity/connect/token"])
-        if code != "200":
-            return "", kind, f"token grant http {code}: {body[:160]}"
-        try:
-            return json.loads(body)["access_token"], None, ""
-        except (ValueError, KeyError):
-            return "", ErrorKind.AUTH_FAILED, f"token grant response unusable: {body[:160]}"
-
-    def _ciphers(self, server, tok):
-        code, body, kind = self._with_retry(server, [
-            "-H", f"Authorization: Bearer {tok}", server.rstrip("/") + "/api/ciphers"])
-        if code != "200":
-            return [], kind, f"ciphers fetch http {code}: {body[:160]}"
-        try:
-            return json.loads(body)["data"], None, ""
-        except (ValueError, KeyError):
-            return [], ErrorKind.AUTH_FAILED, f"ciphers response unusable: {body[:160]}"
+    @staticmethod
+    def _value_of(c: dict) -> str:
+        login = c.get("login") or {}
+        val = login.get("password") or ""
+        if not val:
+            for f in c.get("fields") or []:
+                if f.get("value"):
+                    val = f["value"]
+                    break
+        if not val:
+            val = c.get("notes") or ""
+        return val
 
     def _map_secrets(self, ciphers, cfg):
+        """``ciphers`` are already decrypted (vwcore.decrypt_cipher output)."""
         cfg = self._effective(cfg)
         secrets, warnings = {}, []
         for c in ciphers:
             name = c.get("name")
             if not name:
                 continue
-            login = c.get("login") or {}
-            val = login.get("password") or ""
-            if not val:
-                for f in c.get("fields") or []:
-                    if f.get("value"):
-                        val = f["value"]
-                        break
-            if not val:
-                val = c.get("notes") or ""
+            val = self._value_of(c)
             if not val:
                 continue
             if not is_valid_env_name(name):
@@ -345,7 +233,7 @@ class VaultwardenSource(SecretSource):
                     val = (login.get(field) if field else login.get("password")) or ""
                     if not val:
                         for f in c.get("fields") or []:
-                            if field and (f.get("name") == field or f.get("type") == field):
+                            if field and (f.get("name") == field or str(f.get("type")) == field):
                                 val = f.get("value") or ""
                                 break
                     if val:
@@ -357,43 +245,79 @@ class VaultwardenSource(SecretSource):
                 warnings.append(f"Mapped ref {ref!r}: cipher {cipher!r} not in vault")
         return secrets, warnings
 
-    def _read_cache(self, path: Path, ttl: float):
+    @staticmethod
+    def _unlink(path: Path):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
+    def _load_blob(self, path: Path):
+        """Validated cache blob or None. A blob of any other format, or holding any value that is not
+        plaintext, is deleted and ignored — the cache can never hand back ciphertext."""
         try:
             blob = json.loads(path.read_text())
-            if time.time() - float(blob.get("at", 0)) <= ttl:
-                return blob.get("secrets") or {}
+        except FileNotFoundError:
+            return None
         except (OSError, ValueError):
-            pass
+            self._unlink(path)
+            return None
+        ok = (isinstance(blob, dict) and blob.get("format") == CACHE_FORMAT
+              and isinstance(blob.get("secrets"), dict) and isinstance(blob.get("at"), (int, float)))
+        if ok:
+            try:
+                for k, v in blob["secrets"].items():
+                    assert_plaintext(v, f"cached {k}")
+            except DecryptError:
+                ok = False
+        if not ok:
+            self._unlink(path)
+            return None
+        return blob
+
+    def _read_cache(self, path: Path, ttl: float):
+        blob = self._load_blob(path)
+        if blob is not None and 0 <= time.time() - float(blob["at"]) <= ttl:
+            return dict(blob["secrets"])
         return None
 
     def _write_cache(self, path: Path, secrets):
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"at": time.time(), "secrets": secrets}))
-            os.chmod(path, 0o600)
+            tmp = path.with_suffix(".tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                json.dump({"format": CACHE_FORMAT, "version": __version__, "at": time.time(),
+                           "secrets": secrets}, fh)
+            os.replace(tmp, path)
         except OSError:
             pass
 
     def _stale_fallback(self, cache_path: Path, window: float, kind, result: FetchResult):
-        # Stale last-good ONLY for transport failures — never AUTH (BSM policy).
+        # Stale last-good ONLY for transport failures — never AUTH or DECRYPT (BSM policy).
         if kind in (ErrorKind.NETWORK, ErrorKind.TIMEOUT, ErrorKind.RATE_LIMITED):
-            try:
-                blob = json.loads(cache_path.read_text())
-                age = time.time() - float(blob.get("at", 0))
+            blob = self._load_blob(cache_path)
+            if blob is not None:
+                age = time.time() - float(blob["at"])
                 if 0 <= age <= window:
-                    result.secrets = blob.get("secrets") or {}
+                    result.secrets = dict(blob["secrets"])
                     result.warnings.append(
                         f"live fetch failed ({result.error}); served stale cache ({int(age)}s old)")
-                    result.error = ""
+                    result.error = None
                     result.error_kind = None
-            except (OSError, ValueError):
-                pass
         return result
 
 
 def clear_caches(home_path=None):
-    base = Path(home_path) if home_path else Path("/opt/data")
-    d = base / ".cache" / "vaultwarden-secrets"
+    if home_path is None:
+        try:
+            from hermes_constants import get_hermes_home
+            home_path = get_hermes_home()
+        except Exception:
+            home_path = os.environ.get("HERMES_HOME") or "/opt/data"
+    d = Path(home_path) / ".cache" / "vaultwarden-secrets"
     try:
         for p in d.glob("*.json"):
             p.unlink()
@@ -402,4 +326,13 @@ def clear_caches(home_path=None):
 
 
 def register(ctx):
-    ctx.register_secret_source(VaultwardenSource(ctx))
+    source = VaultwardenSource(ctx)
+    ctx.register_secret_source(source)
+    reg = getattr(ctx, "register_login_backend", None)
+    if reg is None:
+        return
+    try:
+        from .login_backend import VaultwardenLoginBackend
+        reg(VaultwardenLoginBackend(source))
+    except Exception as exc:  # never let the optional backend break the secret source
+        logger.warning("vaultwarden-secrets: login backend not registered (%s)", type(exc).__name__)

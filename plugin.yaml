@@ -1,10 +1,11 @@
 name: vaultwarden-secrets
-description: Secret source for self-hosted Vaultwarden — resolves env vars from a seat's vault at startup (Bitwarden Secrets Manager replacement for self-hosted estates).
-version: 0.1.1
+description: Secret source + browser_vault login backend for self-hosted Vaultwarden — decrypts a seat's personal and organization-collection items client-side (VW_<SEAT>_USER_KEY) and fails loudly on anything that does not decrypt.
+version: 0.2.0
 author: HNIC estate
 license: MIT
 hooks:
   - register_secret_source
+  - register_login_backend
 config_schema:
   seat:
     type: str
@@ -45,4 +46,4 @@ config_schema:
   timeout_seconds:
     type: int
     default: 30
-    description: Per-call curl timeout.
+    description: Per-call HTTP timeout.

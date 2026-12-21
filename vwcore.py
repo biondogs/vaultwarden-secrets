@@ -355,6 +355,12 @@ def urllib_transport(method, url, headers, body, timeout):
                          "network") from None
 
 
+# Vaultwarden >= 1.38 rejects every login without a ``Bitwarden-Client-Version`` header (400
+# version_header_missing) and parses it as semver; accounts on V2 encryption need >= 2026.10.1.
+# Sent on every request so token grant and sync behave like an official client of this version.
+CLIENT_VERSION = "2026.11.0"
+
+
 def _status_kind(code: int) -> str:
     if code in (400, 401, 403):
         return "auth"
@@ -378,6 +384,7 @@ def fetch_sync(seat: Seat, transport: Optional[Transport] = None, retries: int =
 
     def call(method, path, headers, body):
         code, text = 0, ""
+        headers = {**headers, "Bitwarden-Client-Version": CLIENT_VERSION}
         for attempt in range(retries + 1):
             code, text = transport(method, seat.server + path, headers, body, seat.timeout)
             if code != 429 or attempt >= retries:

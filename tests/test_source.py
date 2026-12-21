@@ -168,3 +168,18 @@ def test_error_text_never_contains_values(plugin, world, home, cfg):
     bad["login"]["password"] = bad["login"]["password"][:-6] + "AAAAA="
     r = _src(plugin, world).fetch(cfg, home)
     assert r.error and "supersecretvalue" not in r.error and "synthetic-secret" not in r.error
+
+
+def test_every_request_sends_bitwarden_client_version(plugin, world, home, cfg):
+    """Vaultwarden >= 1.38 answers 400 version_header_missing to a login without this header."""
+    seen = []
+    inner = world.transport_fn
+
+    def spy(method, url, headers, body, timeout):
+        seen.append(headers.get("Bitwarden-Client-Version"))
+        return inner(method, url, headers, body, timeout)
+
+    world.cipher("p1", "PERSONAL_TOKEN", password="pw-personal")
+    r = plugin.VaultwardenSource(ctx=None, transport=spy).fetch(cfg, home)
+    assert r.error is None, r.error
+    assert seen and all(v == "2026.11.0" for v in seen), seen

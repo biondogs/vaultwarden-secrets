@@ -1,7 +1,8 @@
 # vaultwarden-secrets
 
 A [Hermes Agent](https://github.com/NousResearch/hermes-agent) plugin that loads environment variables, such as API
-keys, from a self-hosted Vaultwarden vault when Hermes starts. Decryption happens on the Hermes machine. No `bw` CLI.
+keys, from a self-hosted Vaultwarden vault when Hermes starts. It can also offer the vault's logins to Hermes'
+`browser_vault` tool. Decryption happens on the Hermes machine. No `bw` CLI.
 
 Needs Hermes 1.1.0 or later.
 
@@ -41,6 +42,37 @@ with another name, map it:
     env:
       GITHUB_TOKEN: "GitHub bot/token"     # item/field; without a field, the password
 
+## Browser login
+
+Hermes 1.1 accepts a password-manager login only from plugins bundled with it, or from its catalog at tier `verified` or
+`official`. Installed the normal way, this plugin loads your keys, and Hermes logs that it refused the login part.
+
+To use browser login on your own machine, put the plugin where Hermes keeps its bundled ones. Hermes then trusts it like its
+own code: it always runs inside the Hermes process, even with `plugins.isolation: host`, and is not checked against the
+catalog's list of removed plugins.
+
+1. Remove the normal install, which would otherwise take precedence: `hermes plugins remove vaultwarden-secrets`
+2. Copy the plugin in. `hermes --version` shows the install directory:
+
+       HERMES=~/.hermes/hermes-agent
+       git clone -b feat/browser-login https://github.com/biondogs/vaultwarden-secrets /tmp/vaultwarden-secrets
+       mkdir -p "$HERMES/plugins/vaultwarden-secrets"
+       cp /tmp/vaultwarden-secrets/{plugin.yaml,__init__.py,vwcore.py,login_backend.py} "$HERMES/plugins/vaultwarden-secrets/"
+       echo "plugins/vaultwarden-secrets/" >> "$HERMES/.git/info/exclude"
+
+   The last line stops git, and so `hermes update`, from treating the folder as a local change. In the Hermes container,
+   mount the folder read-only at `/opt/hermes/plugins/vaultwarden-secrets` instead.
+3. Enable it in `~/.hermes/config.yaml`, next to the `secrets` section above, and restart Hermes:
+
+       plugins:
+         enabled: [vaultwarden-secrets]
+       vault:
+         vaultwarden:
+           enabled: true
+
+To update, copy the four files again. Items are offered when they are logins with a website address, and are filled only on
+exactly that site. One-time codes work when the item stores an authenticator key.
+
 ## Settings
 
 Under `secrets.vaultwarden`, or in the plugin's settings form, which wins.
@@ -64,5 +96,4 @@ Under `secrets.vaultwarden`, or in the plugin's settings form, which wins.
 
 ## Upgrading
 
-From 0.2.x: configuration, seats and `.env` names stay the same. 0.3.0 has no browser login; the
-`feat/browser-login` branch does.
+From 0.2.x: configuration, seats and `.env` names stay the same. On Hermes 1.1 browser login needs the install above.

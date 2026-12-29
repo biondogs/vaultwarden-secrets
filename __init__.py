@@ -49,8 +49,6 @@ from .vwcore import DecryptError, VaultError, assert_plaintext, validate_server_
 
 logger = logging.getLogger(__name__)
 
-__version__ = "0.2.0"
-
 # Cache format marker. Bump when the cached payload's meaning changes; any other value
 # (including v0.1.1's unversioned {"at","secrets"} blobs, which held ciphertext) is discarded.
 CACHE_FORMAT = "vaultwarden-secrets/plaintext-v2"
@@ -306,8 +304,7 @@ class VaultwardenSource(SecretSource):
             tmp = path.with_suffix(".tmp")
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w") as fh:
-                json.dump({"format": CACHE_FORMAT, "version": __version__, "at": time.time(),
-                           "secrets": secrets}, fh)
+                json.dump({"format": CACHE_FORMAT, "at": time.time(), "secrets": secrets}, fh)
             os.replace(tmp, path)
         except OSError:
             pass

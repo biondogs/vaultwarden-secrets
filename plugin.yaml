@@ -1,6 +1,6 @@
 name: vaultwarden-secrets
 description: Secret source + browser_vault login backend for self-hosted Vaultwarden — decrypts a seat's personal and organization-collection items client-side (VW_<SEAT>_USER_KEY) and fails loudly on anything that does not decrypt.
-version: 0.2.1
+version: 0.2.2
 author: HNIC estate
 license: MIT
 hooks:

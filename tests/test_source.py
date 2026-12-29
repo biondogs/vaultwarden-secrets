@@ -239,6 +239,10 @@ def slow_server(request):
                 self._reply(200, b"{", length=1_000_000)
                 while not released.wait(0.05):
                     self.wfile.write(b" ")
+            elif request.param == "cuts_the_body":
+                self._reply(200, b"{", length=1000)
+            elif request.param == "drops_the_connection":
+                pass  # the server closes the socket when this handler returns
             else:
                 released.wait(0.6)
                 self._reply(200, b'{"access_token": "tok-synthetic"}')
@@ -264,7 +268,8 @@ def apply_all(plugin, monkeypatch):
     registry._reset_registry_for_tests()
 
 
-@pytest.mark.parametrize("slow_server", ["stalls_on_sync", "trickles", "rate_limits"], indirect=True)
+@pytest.mark.parametrize("slow_server", ["stalls_on_sync", "trickles", "rate_limits", "cuts_the_body",
+                                         "drops_the_connection"], indirect=True)
 def test_stale_key_is_applied_when_the_server_never_finishes(plugin, world, home, cfg, slow_server, apply_all):
     world.cipher("o1", "ORG_TOKEN", org=True, password="pw-last-good")
     cfg["server"] = slow_server

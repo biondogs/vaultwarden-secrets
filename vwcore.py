@@ -14,6 +14,7 @@ import base64
 import concurrent.futures
 import hashlib
 import hmac
+import http.client
 import json
 import math
 import re
@@ -385,6 +386,8 @@ def urllib_transport(method, url, headers, body, timeout):
             raise VaultError(f"{method} {urllib.parse.urlsplit(url).path} timed out", "timeout") from None
         raise VaultError(f"{method} {urllib.parse.urlsplit(url).path}: {type(e.reason).__name__}",
                          "network") from None
+    except (OSError, http.client.HTTPException) as e:  # the connection broke after it was opened
+        raise VaultError(f"{method} {urllib.parse.urlsplit(url).path}: {type(e).__name__}", "network") from None
 
 
 # Vaultwarden >= 1.38 rejects every login without a ``Bitwarden-Client-Version`` header (400

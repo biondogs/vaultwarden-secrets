@@ -46,4 +46,4 @@ config_schema:
   timeout_seconds:
     type: int
     default: 30
-    description: Per-call HTTP timeout.
+    description: Total time in seconds for all network work of one fetch, retries included (max 3600).

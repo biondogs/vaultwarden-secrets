@@ -1,4 +1,5 @@
 import base64
+import threading
 
 import pytest
 
@@ -88,6 +89,23 @@ def test_unconfigured_seat_raises(login_mod, plugin, world, home, cfg):
     b = _backend(login_mod, plugin, world, home, dict(cfg, seat="NOPE"))
     with pytest.raises(login_mod.BackendError):
         b.list_items()
+
+
+def test_blocked_request_is_abandoned_at_the_deadline(login_mod, plugin, world, home, cfg):
+    """A transport that ignores its timeout, the way a hanging DNS lookup does."""
+    released = threading.Event()
+
+    def blocked(method, url, headers, body, timeout):
+        released.wait(10)
+        return 500, ""
+
+    world.transport_fn = blocked
+    b = _backend(login_mod, plugin, world, home, cfg, vault={"enabled": True, "timeout_seconds": 0.2})
+    try:
+        with pytest.raises(login_mod.BackendError, match=r"\(timeout\)"):
+            b.list_items()
+    finally:
+        released.set()
 
 
 def test_seat_override_from_vault_section(login_mod, plugin, world, home, cfg):

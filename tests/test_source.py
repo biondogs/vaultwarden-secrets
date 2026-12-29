@@ -1,10 +1,13 @@
 import base64
 import json
 import os
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import bwcrypto
 import pytest
+from agent.secret_sources import registry
 from agent.secret_sources.base import ErrorKind
 
 
@@ -213,6 +216,67 @@ def test_every_request_sends_bitwarden_client_version(plugin, world, home, cfg):
     assert seen and all(v == "2026.11.0" for v in seen), seen
 
 
+# --- slow server -------------------------------------------------------------------
+@pytest.fixture
+def slow_server(request):
+    """Url of a real HTTP server that never completes a sync, in the way named by the parameter."""
+    released = threading.Event()  # set at teardown; the waits below pace the server, no test step relies on them
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _reply(self, code, body, length=None):
+            self.send_response(code)
+            self.send_header("Content-Length", str(length or len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            if request.param == "rate_limits":
+                self._reply(429, b"Try again in 2s")
+            elif request.param == "trickles":
+                self._reply(200, b"{", length=1_000_000)
+                while not released.wait(0.05):
+                    self.wfile.write(b" ")
+            else:
+                released.wait(0.6)
+                self._reply(200, b'{"access_token": "tok-synthetic"}')
+
+        def do_GET(self):
+            released.wait()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    released.set()
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.fixture
+def apply_all(plugin, monkeypatch):
+    """Hermes' real apply pass with only this plugin registered."""
+    registry._reset_registry_for_tests()
+    monkeypatch.setattr(registry, "_ensure_builtin_sources", lambda: None)
+    assert registry.register_source(plugin.VaultwardenSource())
+    yield registry.apply_all
+    registry._reset_registry_for_tests()
+
+
+@pytest.mark.parametrize("slow_server", ["stalls_on_sync", "trickles", "rate_limits"], indirect=True)
+def test_stale_key_is_applied_when_the_server_never_finishes(plugin, world, home, cfg, slow_server, apply_all):
+    world.cipher("o1", "ORG_TOKEN", org=True, password="pw-last-good")
+    cfg["server"] = slow_server
+    _src(plugin, world).fetch(cfg, home)  # last good fetch, over the in-memory transport
+    _expire(next((home / ".cache" / "vaultwarden-secrets").glob("*.json")))
+    cfg["timeout_seconds"] = 1
+    env = {}
+    report = apply_all({"vaultwarden": cfg}, home, environ=env)
+    assert env == {"ORG_TOKEN": "pw-last-good"}, report.sources[0].result.error
+    assert any("served stale cache" in w for w in report.sources[0].result.warnings)
+
+
 # --- malformed settings ------------------------------------------------------------
 @pytest.mark.parametrize("raw, expected", [
     ("junk", 30.0), (None, 30.0), (True, 30.0), (float("nan"), 30.0), (float("inf"), 30.0), (0, 30.0), (-5, 30.0),
@@ -220,7 +284,7 @@ def test_every_request_sends_bitwarden_client_version(plugin, world, home, cfg):
 ])
 def test_unusable_timeout_becomes_30_and_huge_one_is_capped(plugin, home, cfg, raw, expected):
     cfg["timeout_seconds"] = raw
-    assert plugin.VaultwardenSource().fetch_timeout_seconds(cfg) == expected
+    assert plugin.VaultwardenSource().fetch_timeout_seconds(cfg) == expected + 5
     assert plugin.vwcore.resolve_seat(cfg, home).timeout == expected
 
 

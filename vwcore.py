@@ -11,12 +11,15 @@ Security posture (v0.2.0):
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import hashlib
 import hmac
 import json
 import math
 import re
 import socket
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -402,20 +405,45 @@ def _device_id(seat: str) -> str:
 
 def fetch_sync(seat: Seat, transport: Optional[Transport] = None, retries: int = 2,
                sleep: Optional[Callable[[float], None]] = None) -> dict:
-    """Token grant + /api/sync. Returns the sync JSON (still encrypted)."""
-    import time as _t
-    transport = transport or urllib_transport
-    sleep = sleep or _t.sleep
+    """Token grant + /api/sync. Returns the sync JSON (still encrypted).
 
+    ``seat.timeout`` covers everything together: DNS, both requests, 429 retries and body reads. A socket
+    timeout cannot do that (it restarts with every byte), so the exchange runs in a daemon thread that is
+    abandoned at the deadline; only the one-shot future connects it to the caller.
+    """
+    deadline = time.monotonic() + seat.timeout
+    outcome: concurrent.futures.Future = concurrent.futures.Future()
+
+    def run():
+        try:
+            outcome.set_result(_exchange(seat, transport or urllib_transport, retries, sleep or time.sleep, deadline))
+        except Exception as exc:  # re-raised in the caller by outcome.result()
+            outcome.set_exception(exc)
+
+    threading.Thread(target=run, name="vaultwarden-fetch", daemon=True).start()
+    try:
+        return outcome.result(timeout=seat.timeout)
+    except concurrent.futures.TimeoutError:
+        raise VaultError(f"no complete answer from the server within {seat.timeout:g}s", "timeout") from None
+
+
+def _exchange(seat: Seat, transport: Transport, retries: int, sleep: Callable[[float], None],
+              deadline: float) -> dict:
     def call(method, path, headers, body):
         code, text = 0, ""
         headers = {**headers, "Bitwarden-Client-Version": CLIENT_VERSION}
         for attempt in range(retries + 1):
-            code, text = transport(method, seat.server + path, headers, body, seat.timeout)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise VaultError(f"no time left for {method} {path.split('?')[0]}", "timeout")
+            code, text = transport(method, seat.server + path, headers, body, remaining)
             if code != 429 or attempt >= retries:
                 break
             m = re.search(r"try again in (\d+)\s*s", text, re.IGNORECASE)
-            sleep(min(float(m.group(1)) + 0.5, 5.0) if m else 1.0)
+            delay = min(float(m.group(1)) + 0.5, 5.0) if m else 1.0
+            if time.monotonic() + delay >= deadline:
+                break  # report the 429 now instead of sleeping into a timeout
+            sleep(delay)
         return code, text
 
     form = urllib.parse.urlencode({

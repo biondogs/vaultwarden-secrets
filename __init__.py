@@ -21,7 +21,7 @@ Config (secrets.vaultwarden):
   cache_ttl_seconds: 300      # fresh disk cache TTL; 0 or less = no cache file, no stale fallback
   cache_max_stale_seconds: 86400  # stale last-good window for transport failures only
   env:                        # optional mapped refs: VAR: "cipher" or "cipher/field"
-  timeout_seconds: 30
+  timeout_seconds: 30         # total time for all network work of one fetch, retries included
 
 Bulk shape: every cipher whose decrypted name is a valid env-var name becomes an env var;
 its value is login.password, else the first custom field, else notes. Mapped refs (env:)
@@ -54,6 +54,10 @@ __version__ = "0.2.0"
 # Cache format marker. Bump when the cached payload's meaning changes; any other value
 # (including v0.1.1's unversioned {"at","secrets"} blobs, which held ciphertext) is discarded.
 CACHE_FORMAT = "vaultwarden-secrets/plaintext-v2"
+
+# What Hermes' budget for fetch() allows on top of timeout_seconds, so that after a network timeout there is
+# still time to serve the stale cache.
+_FETCH_MARGIN_SECONDS = 5.0
 
 _KIND = {
     "config": ErrorKind.NOT_CONFIGURED,
@@ -118,7 +122,7 @@ class VaultwardenSource(SecretSource):
         return bool(self._effective(cfg).get("override_existing", True))
 
     def fetch_timeout_seconds(self, cfg: dict) -> float:
-        return vwcore.timeout_seconds(self._effective(cfg))
+        return vwcore.timeout_seconds(self._effective(cfg)) + _FETCH_MARGIN_SECONDS
 
     def protected_env_vars(self, cfg: dict):
         seat = vwcore.seat_name(self._effective(cfg))
@@ -138,7 +142,7 @@ class VaultwardenSource(SecretSource):
             "cache_max_stale_seconds": {"description": "Stale last-good window on transport failure", "default": 86400},
             "override_existing": {"description": "Vault values overwrite .env/shell values", "default": True},
             "env": {"description": "Mapped refs: VAR -> 'cipher' or 'cipher/field'", "default": {}},
-            "timeout_seconds": {"description": "Per-call HTTP timeout", "default": 30},
+            "timeout_seconds": {"description": "Total time for all network work of one fetch (max 3600)", "default": 30},
         }
 
     def remediation(self, kind, cfg):

@@ -37,12 +37,6 @@ def plugin():
     return _load_plugin()
 
 
-@pytest.fixture(scope="session")
-def login_mod(plugin):
-    import importlib
-    return importlib.import_module(plugin.__name__ + ".login_backend")
-
-
 class World:
     """One seat: user key + RSA keypair, one org; builds ciphers and serves token/sync."""
 

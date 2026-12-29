@@ -9,10 +9,11 @@ import bwcrypto
 import pytest
 from agent.secret_sources import registry
 from agent.secret_sources.base import ErrorKind
+from hermes_sdk.testing import FakeServices
 
 
 def _src(plugin, world):
-    return plugin.VaultwardenSource(ctx=None, transport=world.transport_fn)
+    return plugin.VaultwardenSource(transport=world.transport_fn)
 
 
 def test_personal_item_with_item_key(plugin, world, home, cfg):
@@ -211,7 +212,7 @@ def test_every_request_sends_bitwarden_client_version(plugin, world, home, cfg):
         return inner(method, url, headers, body, timeout)
 
     world.cipher("p1", "PERSONAL_TOKEN", password="pw-personal")
-    r = plugin.VaultwardenSource(ctx=None, transport=spy).fetch(cfg, home)
+    r = plugin.VaultwardenSource(transport=spy).fetch(cfg, home)
     assert r.error is None, r.error
     assert seen and all(v == "2026.11.0" for v in seen), seen
 
@@ -336,3 +337,11 @@ def test_bad_env_entry_is_skipped_and_the_others_still_load(plugin, world, home,
     assert r.error is None, r.error
     assert r.secrets == {"PORTAL": "pw", "PORTAL_USER": "alice"}
     assert len(r.warnings) == 1 and str(var if ref != "PORTAL/uris" else ref) in r.warnings[0]
+
+
+def test_exported_plugin_builds_a_source_that_lets_the_settings_form_win(plugin, world, home, cfg):
+    [factory] = plugin.plugin.provider_factories
+    source = factory(FakeServices(settings={"seat": world.SEAT, "timeout_seconds": 7}))
+    assert source.is_enabled(cfg)
+    assert source.fetch_timeout_seconds(dict(cfg, timeout_seconds=99)) == 7 + 5
+    assert f"VW_{world.SEAT}_USER_KEY" in source.protected_env_vars({"enabled": True, "seat": "OTHER"})

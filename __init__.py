@@ -1,8 +1,7 @@
-"""Vaultwarden secret source + browser-vault login backend for self-hosted estates.
+"""Vaultwarden secret source for self-hosted estates, built on the Hermes Python SDK.
 
 Resolves environment variables from a seat's Vaultwarden vault at process startup
-(Bitwarden Secrets Manager replacement), and offers the seat's logins to the core
-``browser_vault`` tool as a plugin LoginBackend (``vault.vaultwarden.enabled: true``).
+(Bitwarden Secrets Manager replacement).
 
 v0.2.0: client-side decryption. Org-collection items are decrypted with the org key
 unwrapped via the seat's RSA key (``VW_<SEAT>_USER_KEY``), item keys honoured, NULL item
@@ -31,23 +30,19 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import os
+import re
 import time
 from pathlib import Path
+from typing import Callable, Optional
 
-from agent.secret_sources.base import (
-    ErrorKind,
-    FetchResult,
-    SecretSource,
-    coerce_float,
-    is_valid_env_name,
-)
+from hermes_sdk import Plugin
+from hermes_sdk.providers import ErrorKind, FetchResult, SecretSource
 
 from . import vwcore
-from .vwcore import DecryptError, VaultError, assert_plaintext, validate_server_url  # noqa: F401 (re-export)
+from .vwcore import DecryptError, VaultError, assert_plaintext
 
-logger = logging.getLogger(__name__)
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 # Cache format marker. Bump when the cached payload's meaning changes; any other value
 # (including v0.1.1's unversioned {"at","secrets"} blobs, which held ciphertext) is discarded.
@@ -66,6 +61,13 @@ _KIND = {
     "decrypt": ErrorKind.INTERNAL,
     "shape": ErrorKind.INTERNAL,
 }
+
+
+def _number(value, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def _legacy_cache_name(server: str, cid: str, seat: str) -> str:
@@ -94,19 +96,19 @@ class VaultwardenSource(SecretSource):
         "env", "timeout_seconds",
     })
 
-    def __init__(self, ctx=None, transport=None):
-        self._ctx = ctx
+    def __init__(self, setting: Optional[Callable[[str], object]] = None, transport=None):
+        self._setting = setting  # reads one key of plugins.entries.<id>.settings; None when unset
         self._transport = transport  # tests inject; None -> urllib
 
     def _effective(self, cfg: dict) -> dict:
         """secrets.<name> merged with plugins.entries.<id>.settings (form wins where set)."""
         cfg = cfg if isinstance(cfg, dict) else {}
-        if self._ctx is None:
+        if self._setting is None:
             return cfg
         merged = dict(cfg)
         for key in self._SCHEMA_KEYS:
             try:
-                val = self._ctx.get_config(key)
+                val = self._setting(key)
             except Exception:
                 val = None
             if val is not None:
@@ -165,8 +167,8 @@ class VaultwardenSource(SecretSource):
         except VaultError as exc:
             return result.fail(str(exc), _KIND.get(exc.kind, ErrorKind.INTERNAL))
 
-        ttl = coerce_float(cfg.get("cache_ttl_seconds", 300), 300.0)
-        stale_window = coerce_float(cfg.get("cache_max_stale_seconds", 86400), 86400.0)
+        ttl = _number(cfg.get("cache_ttl_seconds", 300), 300.0)
+        stale_window = _number(cfg.get("cache_max_stale_seconds", 86400), 86400.0)
         cache_dir = home_path / ".cache" / "vaultwarden-secrets"
         cache_path = cache_dir / _cache_name(seat.server, seat.client_id, seat.name)
         # v0.1.1 cache entries held ciphertext: never read them, remove them.
@@ -226,7 +228,7 @@ class VaultwardenSource(SecretSource):
             val = self._value_of(c)
             if not val:
                 continue
-            if not is_valid_env_name(name):
+            if not _ENV_NAME.fullmatch(name):
                 warnings.append(f"Skipping cipher {name!r}: not a valid env-var name")
                 continue
             secrets[name] = val
@@ -235,7 +237,7 @@ class VaultwardenSource(SecretSource):
             warnings.append("Ignoring secrets.vaultwarden.env: it must map VAR names to 'cipher' or 'cipher/field'")
             env = None
         for var, ref in (env or {}).items():
-            if not isinstance(var, str) or not is_valid_env_name(var):
+            if not isinstance(var, str) or not _ENV_NAME.fullmatch(var):
                 warnings.append(f"Skipping env entry {var!r}: not a valid env-var name")
                 continue
             if not isinstance(ref, str) or not ref.strip():
@@ -324,29 +326,5 @@ class VaultwardenSource(SecretSource):
         return result
 
 
-def clear_caches(home_path=None):
-    if home_path is None:
-        try:
-            from hermes_constants import get_hermes_home
-            home_path = get_hermes_home()
-        except Exception:
-            home_path = os.environ.get("HERMES_HOME") or "/opt/data"
-    d = Path(home_path) / ".cache" / "vaultwarden-secrets"
-    try:
-        for p in d.glob("*.json"):
-            p.unlink()
-    except OSError:
-        pass
-
-
-def register(ctx):
-    source = VaultwardenSource(ctx)
-    ctx.register_secret_source(source)
-    reg = getattr(ctx, "register_login_backend", None)
-    if reg is None:
-        return
-    try:
-        from .login_backend import VaultwardenLoginBackend
-        reg(VaultwardenLoginBackend(source))
-    except Exception as exc:  # never let the optional backend break the secret source
-        logger.warning("vaultwarden-secrets: login backend not registered (%s)", type(exc).__name__)
+plugin = Plugin()
+plugin.provider(lambda services: VaultwardenSource(services.settings.get))

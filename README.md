@@ -13,10 +13,7 @@ Needs Hermes 1.1.0 or later.
        hermes plugins install biondogs/vaultwarden-secrets
        hermes plugins enable vaultwarden-secrets
 
-   That installs the `main` branch. For a branch that is not merged yet, such as `feat/browser-login`, install its commit:
-
-       hermes plugins install biondogs/vaultwarden-secrets --ref \
-         "$(git ls-remote https://github.com/biondogs/vaultwarden-secrets feat/browser-login | cut -f1)"
+   This loads your keys. For browser login too, use the steps in "Browser login" below instead.
 
 2. Add the account ("seat") to `~/.hermes/vaultwarden-agents.map`, one per line:
 
@@ -69,7 +66,7 @@ These steps replace step 1 of "Set up". Run `get_user_key.py` from the clone in 
 2. Copy the plugin in. `hermes --version` shows the install directory:
 
        HERMES=~/.hermes/hermes-agent
-       git clone -b feat/browser-login https://github.com/biondogs/vaultwarden-secrets /tmp/vaultwarden-secrets
+       git clone https://github.com/biondogs/vaultwarden-secrets /tmp/vaultwarden-secrets
        mkdir -p "$HERMES/plugins/vaultwarden-secrets"
        cp /tmp/vaultwarden-secrets/{plugin.yaml,__init__.py,vwcore.py,login_backend.py} "$HERMES/plugins/vaultwarden-secrets/"
        echo "plugins/vaultwarden-secrets/" >> "$HERMES/.git/info/exclude"

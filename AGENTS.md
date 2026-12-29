@@ -4,8 +4,8 @@
 client (seat settings, HTTP, decryption) and imports nothing from Hermes. `get_user_key.py` is a script users run once during
 setup; Hermes never loads it.
 
-`login_backend.py` offers the vault's logins to Hermes' `browser_vault` tool. `hermes_sdk` cannot register one, so this
-branch uses the native `register(ctx)` and does not pass `hermes plugins validate --require-sdk`. Hermes accepts the
+`login_backend.py` offers the vault's logins to Hermes' `browser_vault` tool. `hermes_sdk` cannot register one, so the
+plugin uses the native `register(ctx)` and does not pass `hermes plugins validate --require-sdk`. Hermes accepts the
 backend only from its own plugins folder (README, "Browser login"); a refused backend must never stop keys from loading.
 
 ## Tests

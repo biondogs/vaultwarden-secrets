@@ -18,7 +18,7 @@ Config (secrets.vaultwarden):
   client_id / client_secret:  # direct creds; else VW_<SEAT>_CLIENT_ID/_SECRET from .env
                               # VW_<SEAT>_USER_KEY (b64, 64 bytes) from .env is required
   override_existing: true
-  cache_ttl_seconds: 300      # fresh disk cache TTL; 0 disables fresh reuse
+  cache_ttl_seconds: 300      # fresh disk cache TTL; 0 or less = no cache file, no stale fallback
   cache_max_stale_seconds: 86400  # stale last-good window for transport failures only
   env:                        # optional mapped refs: VAR: "cipher" or "cipher/field"
   timeout_seconds: 30
@@ -135,7 +135,8 @@ class VaultwardenSource(SecretSource):
             "server": {"description": "Vaultwarden base url (overrides seat_map)", "default": ""},
             "client_id": {"description": "Direct client id (else VW_<SEAT>_CLIENT_ID)", "default": ""},
             "client_secret": {"description": "Direct client secret (else VW_<SEAT>_CLIENT_SECRET)", "default": ""},
-            "cache_ttl_seconds": {"description": "Fresh disk cache TTL; 0 disables", "default": 300},
+            "cache_ttl_seconds": {"description": "Fresh disk cache TTL; 0 or less turns the cache off "
+                                                 "(nothing on disk, no stale fallback)", "default": 300},
             "cache_max_stale_seconds": {"description": "Stale last-good window on transport failure", "default": 86400},
             "override_existing": {"description": "Vault values overwrite .env/shell values", "default": True},
             "env": {"description": "Mapped refs: VAR -> 'cipher' or 'cipher/field'", "default": {}},
@@ -172,7 +173,10 @@ class VaultwardenSource(SecretSource):
         self._unlink(cache_dir / _legacy_cache_name(seat.server, seat.client_id, seat.name))
         self._unlink(cache_dir / _legacy_cache_name(seat.server + "/", seat.client_id, seat.name))
 
-        if ttl > 0:
+        caching = ttl > 0
+        if not caching:
+            self._unlink(cache_path)
+        else:
             cached = self._read_cache(cache_path, ttl)
             if cached is not None:
                 result.secrets = cached
@@ -189,11 +193,12 @@ class VaultwardenSource(SecretSource):
         except VaultError as exc:
             kind = _KIND.get(exc.kind, ErrorKind.INTERNAL)
             result.fail(str(exc), kind)
-            return self._stale_fallback(cache_path, stale_window, kind, result)
+            return self._stale_fallback(cache_path, stale_window, kind, result) if caching else result
 
         result.secrets = secrets
         result.warnings.extend(warnings)
-        self._write_cache(cache_path, secrets)
+        if caching:
+            self._write_cache(cache_path, secrets)
         return result
 
     # --- helpers -----------------------------------------------------------

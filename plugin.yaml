@@ -30,7 +30,7 @@ config_schema:
   cache_ttl_seconds:
     type: int
     default: 300
-    description: Fresh token/secret cache TTL in seconds; 0 disables caching.
+    description: Fresh disk cache TTL in seconds; 0 or less turns the cache off (nothing on disk, no stale fallback).
   cache_max_stale_seconds:
     type: int
     default: 86400

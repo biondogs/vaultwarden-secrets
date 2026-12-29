@@ -100,6 +100,12 @@ def _v2_path(plugin, home, world):
         "http://127.0.0.1:8222", "user.synthetic", world.SEAT)
 
 
+def _expire(path):
+    """Age a cache file past the default TTL, still inside the stale window."""
+    blob = json.loads(path.read_text())
+    path.write_text(json.dumps(dict(blob, at=blob["at"] - 1000)))
+
+
 def test_stale_v011_cache_entry_is_ignored_and_removed(plugin, world, home, cfg):
     world.cipher("o1", "ORG_TOKEN", org=True, password="pw-live")
     legacy = _legacy_path(plugin, home, world)
@@ -132,8 +138,9 @@ def test_v2_cache_holding_ciphertext_is_never_served_fresh_or_stale(plugin, worl
     r = _src(plugin, world).fetch(cfg, home)  # fresh path
     assert r.secrets == {"ORG_TOKEN": "pw-live"}
     p.write_text(json.dumps(tampered))
+    _expire(p)
     world.fail_with = "network"
-    r = _src(plugin, world).fetch(dict(cfg, cache_ttl_seconds=0), home)  # stale path
+    r = _src(plugin, world).fetch(cfg, home)  # stale path
     assert r.error_kind == ErrorKind.NETWORK and r.secrets == {}
     assert not p.exists()
 
@@ -155,13 +162,33 @@ def test_fresh_cache_roundtrip_and_stale_on_network_only(plugin, world, home, cf
     n = len(world.calls)
     r = _src(plugin, world).fetch(cfg, home)
     assert r.secrets == {"ORG_TOKEN": "pw-live"} and len(world.calls) == n  # cache hit
+    _expire(p)
     world.fail_with = "network"
-    r = _src(plugin, world).fetch(dict(cfg, cache_ttl_seconds=0), home)
+    r = _src(plugin, world).fetch(cfg, home)
     assert r.error is None and r.secrets == {"ORG_TOKEN": "pw-live"}
     assert any("served stale cache" in w for w in r.warnings)
     world.fail_with = 401
-    r = _src(plugin, world).fetch(dict(cfg, cache_ttl_seconds=0), home)
+    r = _src(plugin, world).fetch(cfg, home)
     assert r.error_kind == ErrorKind.AUTH_FAILED and r.secrets == {}  # never stale on auth
+
+
+@pytest.mark.parametrize("ttl", [0, -1])
+def test_cache_off_leaves_nothing_on_disk(plugin, world, home, cfg, ttl):
+    world.cipher("o1", "ORG_TOKEN", org=True, password="pw-live")
+    r = _src(plugin, world).fetch(dict(cfg, cache_ttl_seconds=ttl), home)
+    assert r.error is None and r.secrets == {"ORG_TOKEN": "pw-live"}
+    assert not list((home / ".cache").rglob("*.*"))
+
+
+def test_cache_off_removes_the_old_file_and_serves_no_stale_values(plugin, world, home, cfg):
+    world.cipher("o1", "ORG_TOKEN", org=True, password="pw-live")
+    _src(plugin, world).fetch(cfg, home)
+    p = _v2_path(plugin, home, world)
+    assert p.exists()
+    world.fail_with = "network"
+    r = _src(plugin, world).fetch(dict(cfg, cache_ttl_seconds=0), home)
+    assert r.error_kind == ErrorKind.NETWORK and r.secrets == {}
+    assert not p.exists()
 
 
 def test_error_text_never_contains_values(plugin, world, home, cfg):

@@ -195,3 +195,24 @@ def test_unusable_timeout_becomes_30_and_huge_one_is_capped(plugin, home, cfg, r
     cfg["timeout_seconds"] = raw
     assert plugin.VaultwardenSource().fetch_timeout_seconds(cfg) == expected
     assert plugin.vwcore.resolve_seat(cfg, home).timeout == expected
+
+
+@pytest.mark.parametrize("raw", ["pasted-secret", ["pasted-secret"], 7])
+def test_env_that_is_not_a_mapping_is_ignored_with_one_warning(plugin, world, home, cfg, raw):
+    world.cipher("p1", "PERSONAL_TOKEN", password="pw-personal")
+    r = _src(plugin, world).fetch(dict(cfg, env=raw), home)
+    assert r.error is None and r.secrets == {"PERSONAL_TOKEN": "pw-personal"}
+    assert len(r.warnings) == 1 and "secrets.vaultwarden.env" in r.warnings[0]
+    assert "pasted-secret" not in r.warnings[0]
+
+
+@pytest.mark.parametrize("var, ref", [
+    ("BAD-NAME", "PORTAL"), (5, "PORTAL"), ("NO_REF", None), ("NUMBER_REF", 7), ("BLANK_REF", " "),
+    ("LIST_FIELD", "PORTAL/uris"),
+])
+def test_bad_env_entry_is_skipped_and_the_others_still_load(plugin, world, home, cfg, var, ref):
+    world.cipher("p1", "PORTAL", username="alice", password="pw", uris=["https://portal.example.org"])
+    r = _src(plugin, world).fetch(dict(cfg, env={var: ref, "PORTAL_USER": "PORTAL/username"}), home)
+    assert r.error is None, r.error
+    assert r.secrets == {"PORTAL": "pw", "PORTAL_USER": "alice"}
+    assert len(r.warnings) == 1 and str(var if ref != "PORTAL/uris" else ref) in r.warnings[0]

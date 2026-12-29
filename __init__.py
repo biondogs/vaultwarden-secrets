@@ -225,8 +225,18 @@ class VaultwardenSource(SecretSource):
                 warnings.append(f"Skipping cipher {name!r}: not a valid env-var name")
                 continue
             secrets[name] = val
-        for var, ref in (cfg.get("env") or {}).items():
-            cipher, _, field = str(ref).partition("/")
+        env = cfg.get("env")
+        if env is not None and not isinstance(env, dict):
+            warnings.append("Ignoring secrets.vaultwarden.env: it must map VAR names to 'cipher' or 'cipher/field'")
+            env = None
+        for var, ref in (env or {}).items():
+            if not isinstance(var, str) or not is_valid_env_name(var):
+                warnings.append(f"Skipping env entry {var!r}: not a valid env-var name")
+                continue
+            if not isinstance(ref, str) or not ref.strip():
+                warnings.append(f"Skipping env entry {var}: its ref must be 'cipher' or 'cipher/field' text")
+                continue
+            cipher, _, field = ref.partition("/")
             for c in ciphers:
                 if c.get("name") == cipher:
                     login = c.get("login") or {}
@@ -236,10 +246,10 @@ class VaultwardenSource(SecretSource):
                             if field and (f.get("name") == field or str(f.get("type")) == field):
                                 val = f.get("value") or ""
                                 break
-                    if val:
+                    if val and isinstance(val, str):  # login.uris is a list
                         secrets[var] = val
                     else:
-                        warnings.append(f"Mapped ref {ref!r} resolved to empty; not applied")
+                        warnings.append(f"Mapped ref {ref!r} resolved to no text value; not applied")
                     break
             else:
                 warnings.append(f"Mapped ref {ref!r}: cipher {cipher!r} not in vault")

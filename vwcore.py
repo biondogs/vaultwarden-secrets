@@ -277,6 +277,15 @@ def seat_row(home_path: Path, seat: str, map_path: str):
     return None
 
 
+def seat_name(cfg: dict) -> str:
+    return str(cfg.get("seat", "") or "").strip()
+
+
+def seat_env_names(seat: str) -> tuple[str, str, str]:
+    """The .env names a seat's client id, client secret and user key are read from (case kept)."""
+    return f"VW_{seat}_CLIENT_ID", f"VW_{seat}_CLIENT_SECRET", f"VW_{seat}_USER_KEY"
+
+
 DEFAULT_TIMEOUT = 30.0
 MAX_TIMEOUT = 3600.0
 
@@ -309,38 +318,39 @@ class Seat:
 
 
 def resolve_seat(cfg: dict, home_path: Path) -> Seat:
-    seat = str(cfg.get("seat", "") or "").strip()
+    seat = seat_name(cfg)
+    id_var, secret_var, key_var = seat_env_names(seat)
     server = str(cfg.get("server", "") or "").strip()
     cid = str(cfg.get("client_id", "") or "").strip()
     csec = str(cfg.get("client_secret", "") or "").strip()
     map_path = str(cfg.get("seat_map", "") or "").strip()
     row = seat_row(home_path, seat, map_path) if seat else None
     if seat:
-        cid = cid or env_file_get(home_path, f"VW_{seat}_CLIENT_ID")
-        csec = csec or env_file_get(home_path, f"VW_{seat}_CLIENT_SECRET")
+        cid = cid or env_file_get(home_path, id_var)
+        csec = csec or env_file_get(home_path, secret_var)
     if row:
         server = server or row["url"]
     if not seat and not (cid and csec):
         raise VaultError("secrets.vaultwarden.enabled is true but no seat or client credentials are configured.",
                          "config")
     if not cid or not csec:
-        raise VaultError(f"seat {seat}: VW_{seat}_CLIENT_ID / VW_{seat}_CLIENT_SECRET missing from .env", "config")
+        raise VaultError(f"seat {seat}: {id_var} / {secret_var} missing from .env", "config")
     if not server:
         raise VaultError("secrets.vaultwarden has no server url (set server or a seat_map row).", "config")
     try:
         server = validate_server_url(server)
     except ValueError as exc:
         raise VaultError(str(exc), "config") from None
-    uk_b64 = env_file_get(home_path, f"VW_{seat}_USER_KEY") if seat else ""
+    uk_b64 = env_file_get(home_path, key_var) if seat else ""
     if not uk_b64:
-        raise VaultError(f"seat {seat or '(direct)'}: VW_{seat}_USER_KEY missing from .env — v0.2.0 decrypts "
+        raise VaultError(f"seat {seat or '(direct)'}: {key_var} missing from .env — v0.2.0 decrypts "
                          "client-side and needs the seat's 64-byte user key", "config")
     try:
         uk = base64.b64decode(uk_b64, validate=True)
     except Exception:
-        raise VaultError(f"seat {seat}: VW_{seat}_USER_KEY is not valid base64", "config") from None
+        raise VaultError(f"seat {seat}: {key_var} is not valid base64", "config") from None
     if len(uk) != 64:
-        raise VaultError(f"seat {seat}: VW_{seat}_USER_KEY must decode to 64 bytes", "config")
+        raise VaultError(f"seat {seat}: {key_var} must decode to 64 bytes", "config")
     return Seat(seat, server.rstrip("/"), cid, csec, uk, timeout_seconds(cfg))
 
 

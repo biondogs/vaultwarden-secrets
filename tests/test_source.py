@@ -224,6 +224,21 @@ def test_unusable_timeout_becomes_30_and_huge_one_is_capped(plugin, home, cfg, r
     assert plugin.vwcore.resolve_seat(cfg, home).timeout == expected
 
 
+@pytest.mark.parametrize("seat", ["hnic", " Hnic "])
+def test_protected_vars_are_the_ones_the_credentials_were_read_from(plugin, world, home, cfg, seat):
+    env = (home / ".env").read_text().replace(f"VW_{world.SEAT}_", f"VW_{seat.strip()}_")
+    (home / ".env").write_text(env)
+    world.cipher("p1", "PERSONAL_TOKEN", password="pw-personal")
+    cfg.update(seat=seat, server="http://127.0.0.1:8222")
+    r = _src(plugin, world).fetch(cfg, home)
+    assert r.error is None and r.secrets == {"PERSONAL_TOKEN": "pw-personal"}
+    assert plugin.VaultwardenSource().protected_env_vars(cfg) == {l.split("=")[0] for l in env.splitlines()}
+
+
+def test_no_seat_protects_nothing(plugin):
+    assert plugin.VaultwardenSource().protected_env_vars({"seat": None}) == frozenset()
+
+
 @pytest.mark.parametrize("raw", ["pasted-secret", ["pasted-secret"], 7])
 def test_env_that_is_not_a_mapping_is_ignored_with_one_warning(plugin, world, home, cfg, raw):
     world.cipher("p1", "PERSONAL_TOKEN", password="pw-personal")

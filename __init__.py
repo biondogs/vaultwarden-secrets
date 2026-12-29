@@ -121,10 +121,8 @@ class VaultwardenSource(SecretSource):
         return vwcore.timeout_seconds(self._effective(cfg))
 
     def protected_env_vars(self, cfg: dict):
-        seat = str(self._effective(cfg).get("seat", "")).upper()
-        if not seat:
-            return frozenset()
-        return frozenset({f"VW_{seat}_CLIENT_ID", f"VW_{seat}_CLIENT_SECRET", f"VW_{seat}_USER_KEY"})
+        seat = vwcore.seat_name(self._effective(cfg))
+        return frozenset(vwcore.seat_env_names(seat)) if seat else frozenset()
 
     def config_schema(self) -> dict:
         return {

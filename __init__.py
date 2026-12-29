@@ -1,7 +1,12 @@
-"""Vaultwarden secret source for self-hosted estates, built on the Hermes Python SDK.
+"""Vaultwarden secret source + browser-vault login backend for self-hosted estates.
 
 Resolves environment variables from a seat's Vaultwarden vault at process startup
-(Bitwarden Secrets Manager replacement).
+(Bitwarden Secrets Manager replacement), and offers the seat's logins to the core
+``browser_vault`` tool as a plugin LoginBackend (``vault.vaultwarden.enabled: true``).
+
+hermes_sdk has no login backends, so this build registers through the native
+``register(ctx)``. Hermes accepts the login backend only from a bundled or a
+verified/official catalog plugin; anywhere else the secret source loads without it (README.md).
 
 v0.2.0: client-side decryption. Org-collection items are decrypted with the org key
 unwrapped via the seat's RSA key (``VW_<SEAT>_USER_KEY``), item keys honoured, NULL item
@@ -30,17 +35,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import time
 from pathlib import Path
 from typing import Callable, Optional
 
-from hermes_sdk import Plugin
 from hermes_sdk.providers import ErrorKind, FetchResult, SecretSource
 
 from . import vwcore
 from .vwcore import DecryptError, VaultError, assert_plaintext
+
+logger = logging.getLogger(__name__)
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -326,5 +333,12 @@ class VaultwardenSource(SecretSource):
         return result
 
 
-plugin = Plugin()
-plugin.provider(lambda services: VaultwardenSource(services.settings.get))
+def register(ctx):
+    source = VaultwardenSource(ctx.get_config)
+    ctx.register_secret_source(source)
+    try:
+        from .login_backend import VaultwardenLoginBackend
+        ctx.register_login_backend(VaultwardenLoginBackend(source))
+    except Exception as exc:  # the optional backend never breaks the secret source
+        logger.warning("vaultwarden-secrets: browser login is off, keys still load (%s: %s)",
+                       type(exc).__name__, exc)

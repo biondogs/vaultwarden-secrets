@@ -14,6 +14,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import re
 import socket
 import urllib.error
@@ -276,6 +277,24 @@ def seat_row(home_path: Path, seat: str, map_path: str):
     return None
 
 
+DEFAULT_TIMEOUT = 30.0
+MAX_TIMEOUT = 3600.0
+
+
+def timeout_seconds(cfg: dict) -> float:
+    """The ``timeout_seconds`` setting: 30 unless it is a finite number above zero, never above 3600."""
+    raw = cfg.get("timeout_seconds")
+    try:
+        value = float(raw)
+    except OverflowError:  # an int too large for a float
+        return MAX_TIMEOUT if raw > 0 else DEFAULT_TIMEOUT
+    except (TypeError, ValueError):
+        return DEFAULT_TIMEOUT
+    if isinstance(raw, bool) or not math.isfinite(value) or value <= 0:
+        return DEFAULT_TIMEOUT
+    return min(value, MAX_TIMEOUT)
+
+
 @dataclass(frozen=True)
 class Seat:
     name: str
@@ -283,7 +302,7 @@ class Seat:
     client_id: str
     client_secret: str
     user_key: bytes
-    timeout: float = 30.0
+    timeout: float = DEFAULT_TIMEOUT
 
     def __repr__(self) -> str:  # never show secrets
         return f"Seat(name={self.name!r}, server={self.server!r})"
@@ -322,11 +341,7 @@ def resolve_seat(cfg: dict, home_path: Path) -> Seat:
         raise VaultError(f"seat {seat}: VW_{seat}_USER_KEY is not valid base64", "config") from None
     if len(uk) != 64:
         raise VaultError(f"seat {seat}: VW_{seat}_USER_KEY must decode to 64 bytes", "config")
-    try:
-        timeout = float(cfg.get("timeout_seconds", 30))
-    except (TypeError, ValueError):
-        timeout = 30.0
-    return Seat(seat, server.rstrip("/"), cid, csec, uk, timeout)
+    return Seat(seat, server.rstrip("/"), cid, csec, uk, timeout_seconds(cfg))
 
 
 # --- transport ------------------------------------------------------------------

@@ -4,6 +4,7 @@ import os
 import time
 
 import bwcrypto
+import pytest
 from agent.secret_sources.base import ErrorKind
 
 
@@ -183,3 +184,14 @@ def test_every_request_sends_bitwarden_client_version(plugin, world, home, cfg):
     r = plugin.VaultwardenSource(ctx=None, transport=spy).fetch(cfg, home)
     assert r.error is None, r.error
     assert seen and all(v == "2026.11.0" for v in seen), seen
+
+
+# --- malformed settings ------------------------------------------------------------
+@pytest.mark.parametrize("raw, expected", [
+    ("junk", 30.0), (None, 30.0), (True, 30.0), (float("nan"), 30.0), (float("inf"), 30.0), (0, 30.0), (-5, 30.0),
+    (1e9, 3600.0), pytest.param(10 ** 400, 3600.0, id="int-beyond-float"), ("12.5", 12.5),
+])
+def test_unusable_timeout_becomes_30_and_huge_one_is_capped(plugin, home, cfg, raw, expected):
+    cfg["timeout_seconds"] = raw
+    assert plugin.VaultwardenSource().fetch_timeout_seconds(cfg) == expected
+    assert plugin.vwcore.resolve_seat(cfg, home).timeout == expected

@@ -118,7 +118,7 @@ class VaultwardenSource(SecretSource):
         return bool(self._effective(cfg).get("override_existing", True))
 
     def fetch_timeout_seconds(self, cfg: dict) -> float:
-        return float(self._effective(cfg).get("timeout_seconds", 30))
+        return vwcore.timeout_seconds(self._effective(cfg))
 
     def protected_env_vars(self, cfg: dict):
         seat = str(self._effective(cfg).get("seat", "")).upper()

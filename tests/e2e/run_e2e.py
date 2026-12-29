@@ -277,8 +277,22 @@ def ttl_zero(ctx: Context) -> None:
     require(not written, f"cache_ttl_seconds is 0 but these were written: {', '.join(written)}", start)
 
 
+def user_key_script(ctx: Context) -> None:
+    """get_user_key.py, answered on stdin, prints exactly the .env lines the other scenarios use."""
+    vault = ctx.vault
+    script = ctx.new_home().path / "plugins" / PLUGIN / "get_user_key.py"
+    done = subprocess.run([HERMES_PYTHON, "-B", str(script), SEAT, ctx.server.url], text=True, capture_output=True,
+                          input=f"{vault.client_id}\n{vault.client_secret}\n{vault.master_password}\n",
+                          timeout=60, check=False, start_new_session=True)
+    if vault.master_password in done.stdout + done.stderr:
+        raise ScenarioFailed("the master password was printed (not shown)")
+    if done.stdout != (f"\nVW_{SEAT}_CLIENT_ID={vault.client_id}\nVW_{SEAT}_CLIENT_SECRET={vault.client_secret}\n"
+                       f"VW_{SEAT}_USER_KEY={vault.user_key_b64}\n"):
+        raise ScenarioFailed(f"wrong lines, exit {done.returncode}: {done.stderr[-300:]}")
+
+
 # rotated_password is last: it changes the vault the other scenarios compare against.
-SCENARIOS: Final = (first_start, fresh_cache, wrong_client_secret, server_stopped, server_paused,
+SCENARIOS: Final = (user_key_script, first_start, fresh_cache, wrong_client_secret, server_stopped, server_paused,
                     malformed_env_mapping, non_numeric_timeout, ttl_zero, rotated_password)
 
 
@@ -288,7 +302,7 @@ def run_mode(plugin: Path, mode: str) -> int:
 
     failures = 0
     with tempfile.TemporaryDirectory(prefix=f"vw-e2e-{mode}-") as tmp, VaultServer() as server:
-        vault = server.provision()
+        vault = server.provision(argon2=mode == "host")  # one run covers both key derivations
         path, tools = Path(tmp) / "home", Path(tmp) / "tools"
         path.mkdir()
         tools.mkdir()

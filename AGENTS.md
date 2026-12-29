@@ -1,7 +1,11 @@
 # Working on vaultwarden-secrets
 
 `__init__.py` is the Hermes secret source (settings, cache, mapping to env vars). `vwcore.py` is the Vaultwarden
-client (seat settings, HTTP, decryption) and imports nothing from Hermes.
+client (seat settings, HTTP, decryption) and imports nothing from Hermes. `get_user_key.py` is a script users run once during
+setup; Hermes never loads it.
+
+The plugin uses only `hermes_sdk`. Check that with `hermes plugins validate <repo> --require-sdk` and
+`hermes plugins doctor <repo> --ci`, after reading "Keep the live Hermes out of it" below.
 
 ## Tests
 

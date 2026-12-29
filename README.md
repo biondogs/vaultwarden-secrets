@@ -13,18 +13,30 @@ Needs Hermes 1.1.0 or later.
        hermes plugins install biondogs/vaultwarden-secrets
        hermes plugins enable vaultwarden-secrets
 
+   That installs the `main` branch. For a branch that is not merged yet, such as `feat/browser-login`, install its commit:
+
+       hermes plugins install biondogs/vaultwarden-secrets --ref \
+         "$(git ls-remote https://github.com/biondogs/vaultwarden-secrets feat/browser-login | cut -f1)"
+
 2. Add the account ("seat") to `~/.hermes/vaultwarden-agents.map`, one per line:
 
        HNIC | https://vault.example.com | hermes@example.com
 
-3. Add its credentials to `~/.hermes/.env`. The seat name must be spelled the same everywhere, including case:
+3. Add its credentials to `~/.hermes/.env`. Get the account's API key from the web vault (Settings, Security, Keys), then
+   let the script work out the rest. It needs [uv](https://docs.astral.sh/uv/) and asks for the API key and the master
+   password, which is used only on this machine and is not sent or saved:
+
+       cd ~/.hermes/plugins/vaultwarden-secrets
+       uv run get_user_key.py HNIC https://vault.example.com >> ~/.hermes/.env
+
+   It adds these three lines. If you run it again for the same seat, delete the old lines, because the first ones win:
 
        VW_HNIC_CLIENT_ID=user.xxxxxxxx
        VW_HNIC_CLIENT_SECRET=...
        VW_HNIC_USER_KEY=...
 
-   The first two are the account's API key from the web vault. `USER_KEY` is the account's decrypted 64-byte user key
-   in base64. It opens everything the account can read, so use a dedicated account that sees only what Hermes needs.
+   The seat name must be spelled the same everywhere, including case. `USER_KEY` opens everything the account can read,
+   so use a dedicated account that sees only what Hermes needs.
 
 4. Turn it on in `~/.hermes/config.yaml`:
 
@@ -50,6 +62,8 @@ Hermes 1.1 accepts a password-manager login only from plugins bundled with it, o
 To use browser login on your own machine, put the plugin where Hermes keeps its bundled ones. Hermes then trusts it like its
 own code: it always runs inside the Hermes process, even with `plugins.isolation: host`, and is not checked against the
 catalog's list of removed plugins.
+
+These steps replace step 1 of "Set up". Run `get_user_key.py` from the clone in step 2 below.
 
 1. Remove the normal install, which would otherwise take precedence: `hermes plugins remove vaultwarden-secrets`
 2. Copy the plugin in. `hermes --version` shows the install directory:
@@ -97,3 +111,7 @@ Under `secrets.vaultwarden`, or in the plugin's settings form, which wins.
 ## Upgrading
 
 From 0.2.x: configuration, seats and `.env` names stay the same. On Hermes 1.1 browser login needs the install above.
+
+## License
+
+[MIT](LICENSE)

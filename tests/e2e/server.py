@@ -29,6 +29,7 @@ from typing import Any, Final
 import bwcrypto
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 
 IMAGE: Final = "vaultwarden/server:1.38.0"
 KDF_ITERATIONS: Final = 600_000
@@ -50,6 +51,7 @@ class Vault:
     client_id: str
     client_secret: str
     user_key_b64: str
+    master_password: str
     expected: Mapping[str, str]  # env var -> value, for every item whose name is an env-var name
     login: Mapping[str, str]  # the browser login: name, username, password, uri, totp
 
@@ -199,11 +201,17 @@ class VaultServer:
             detail = exc.read().decode(errors="replace")[:500]
             raise ServerError(f"{method} {path}: http {exc.code}: {detail}") from exc
 
-    def provision(self) -> Vault:
+    def provision(self, *, argon2: bool = False) -> Vault:
         """Register a user, log in, read its API key and create the encrypted items."""
         email = f"e2e-{secrets.token_hex(6)}@example.com"
         password = secrets.token_urlsafe(24)
-        master = bwcrypto.master_key(password, email, KDF_ITERATIONS)
+        if argon2:
+            kdf = {"kdf": 1, "kdfIterations": 3, "kdfMemory": 64, "kdfParallelism": 4}
+            master = Argon2id(salt=hashlib.sha256(email.encode()).digest(), length=32, iterations=3, lanes=4,
+                              memory_cost=64 * 1024).derive(password.encode())
+        else:
+            kdf = {"kdf": 0, "kdfIterations": KDF_ITERATIONS}
+            master = bwcrypto.master_key(password, email, KDF_ITERATIONS)
         login_hash = base64.b64encode(hashlib.pbkdf2_hmac("sha256", master, password.encode(), 1, 32)).decode()
         user_key = os.urandom(64)
         user_pair = _keypair(user_key)
@@ -213,7 +221,7 @@ class VaultServer:
         self._call("POST", "/identity/accounts/register/finish", body={
             "email": email, "emailVerificationToken": email_token, "masterPasswordHash": login_hash,
             "key": bwcrypto.enc2(user_key, bwcrypto.stretch(master)),
-            "kdf": 0, "kdfIterations": KDF_ITERATIONS, "keys": user_pair})
+            **kdf, "keys": user_pair})
         token = self._call("POST", "/identity/connect/token", form={
             "grant_type": "password", "username": email, "password": login_hash, "scope": "api offline_access",
             "client_id": "cli", "deviceType": "8", "deviceIdentifier": str(uuid.uuid4()),
@@ -243,7 +251,7 @@ class VaultServer:
         self._add_organization_item(token, email, user_pair["publicKey"], expected["E2E_ORG_KEY"])
 
         self._account = _Account(token, user_key, foo["id"], expected)
-        return Vault(f"user.{user_id}", api_key, base64.b64encode(user_key).decode(), dict(expected), login)
+        return Vault(f"user.{user_id}", api_key, base64.b64encode(user_key).decode(), password, dict(expected), login)
 
     def _add_organization_item(self, token: str, email: str, public_key: str, password: str) -> None:
         org_key = os.urandom(64)

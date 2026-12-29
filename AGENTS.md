@@ -1,7 +1,12 @@
 # Working on vaultwarden-secrets
 
 `__init__.py` is the Hermes secret source (settings, cache, mapping to env vars). `vwcore.py` is the Vaultwarden
-client (seat settings, HTTP, decryption) and imports nothing from Hermes.
+client (seat settings, HTTP, decryption) and imports nothing from Hermes. `get_user_key.py` is a script users run once during
+setup; Hermes never loads it.
+
+`login_backend.py` offers the vault's logins to Hermes' `browser_vault` tool. `hermes_sdk` cannot register one, so this
+branch uses the native `register(ctx)` and does not pass `hermes plugins validate --require-sdk`. Hermes accepts the
+backend only from its own plugins folder (README, "Browser login"); a refused backend must never stop keys from loading.
 
 ## Tests
 
@@ -13,6 +18,7 @@ Set `HERMES_ROOT` to a Hermes git checkout. Its `tests/` folder supplies the con
     RUN="uv run --no-project --python venv/bin/python --with pytest python"
     $RUN -m pytest -q -p no:cacheprovider <repo>/tests                 # unit + conformance, 10 s
     $RUN <repo>/tests/e2e/run_e2e.py <repo>                            # real Vaultwarden in Docker, 75 s
+    $RUN <repo>/tests/e2e/run_login_e2e.py <repo> --chromium <binary>  # fills a real Chromium login page, 75 s
 
 The end-to-end run starts its own Vaultwarden container with a synthetic encrypted vault and a clean Hermes home per
 scenario, in both `plugins.isolation` modes. It removes everything afterwards. It needs Docker and 4 GB of free disk.

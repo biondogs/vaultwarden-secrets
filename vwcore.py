@@ -266,17 +266,21 @@ def env_file_get(home_path: Path, key: str) -> str:
 
 
 def seat_row(home_path: Path, seat: str, map_path: str):
-    p = Path(map_path).expanduser() if map_path else Path(home_path) / ".hermes" / "vaultwarden-agents.map"
-    try:
-        for line in p.read_text().splitlines():
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            parts = [x.strip() for x in line.split("|")]
-            if parts[0] == seat:
-                return {"url": parts[1] if len(parts) > 1 else "", "account": parts[2] if len(parts) > 2 else ""}
-    except OSError:
-        pass
+    if map_path:
+        paths = [Path(map_path).expanduser()]
+    else:  # home_path is normally ~/.hermes itself; the nested path came first in older versions
+        paths = [Path(home_path) / ".hermes" / "vaultwarden-agents.map", Path(home_path) / "vaultwarden-agents.map"]
+    for p in paths:
+        try:
+            for line in p.read_text().splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = [x.strip() for x in line.split("|")]
+                if parts[0] == seat:
+                    return {"url": parts[1] if len(parts) > 1 else "", "account": parts[2] if len(parts) > 2 else ""}
+        except OSError:
+            pass
     return None
 
 

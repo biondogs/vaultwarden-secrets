@@ -303,6 +303,15 @@ def test_no_seat_protects_nothing(plugin):
     assert plugin.VaultwardenSource().protected_env_vars({"seat": None}) == frozenset()
 
 
+def test_default_seat_map_is_found_in_hermes_home_after_the_nested_path(plugin, world, home, cfg):
+    del cfg["seat_map"]
+    (home / "vaultwarden-agents.map").write_text(f"{world.SEAT} | http://127.0.0.1:1111 | seat@example\n")
+    assert plugin.vwcore.resolve_seat(cfg, home).server == "http://127.0.0.1:1111"
+    (home / ".hermes").mkdir()
+    (home / ".hermes" / "vaultwarden-agents.map").write_text(f"{world.SEAT} | http://127.0.0.1:2222 | seat@example\n")
+    assert plugin.vwcore.resolve_seat(cfg, home).server == "http://127.0.0.1:2222"
+
+
 @pytest.mark.parametrize("raw", ["pasted-secret", ["pasted-secret"], 7])
 def test_env_that_is_not_a_mapping_is_ignored_with_one_warning(plugin, world, home, cfg, raw):
     world.cipher("p1", "PERSONAL_TOKEN", password="pw-personal")
